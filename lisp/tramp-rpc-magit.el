@@ -33,12 +33,10 @@
 (require 'tramp-cache)
 (require 'tramp-rpc-protocol)
 (require 'tramp-rpc-connection)
+(require 'tramp-rpc-hops)
 (require 'tramp-rpc-transport)
+(require 'tramp-rpc-environment)
 (require 'tramp-rpc-cache)
-
-;; Functions from tramp-rpc.el
-(declare-function tramp-rpc-file-name-p "tramp-rpc")
-(declare-function tramp-rpc--managed-file-name-p "tramp-rpc-hops" (vec-or-filename))
 
 ;; Functions from magit-section.el.
 (autoload 'magit-section-show "magit-section")
@@ -63,7 +61,7 @@
 ;; Prefetch batches common status queries with commands.run_parallel;
 ;; a second phase handles refs and gitdirs discovered by the first batch.
 ;; The server runs Tokio-managed child processes and returns
-;; {key: {exit_code, stdout, stderr}}.  The process-file cache keeps
+;; [{key, result: {exit_code, stdout, stderr, ...}}].  The process-file cache keeps
 ;; (exit-code . stdout) for callers that discard stderr.  Commands needing
 ;; diagnostics or ordered merged output bypass that cache.
 
@@ -139,17 +137,35 @@ one another's ancestor-discovery state.")
   (when (boundp 'tramp-rpc-magit--prefetch-directories)
     (clrhash tramp-rpc-magit--prefetch-directories)))
 
-(defun tramp-rpc-magit--clear-ancestor-caches-for-connection (vec)
-  "Clear ancestor caches belonging to the connection identified by VEC."
-  (let ((connection-key (tramp-rpc--connection-key-string vec)))
+(defun tramp-rpc-magit--clear-ancestor-caches-for-connection (vec &optional all-routes)
+  "Clear ancestor caches belonging to the connection identified by VEC.
+When ALL-ROUTES is non-nil, clear cached ancestor scans and prefetch
+directories for every proxy route reaching VEC's endpoint."
+  (let ((connection-key (unless all-routes
+                          (tramp-rpc--connection-key-string vec)))
+        (endpoint-prefix (and all-routes
+                              (tramp-rpc--connection-key-endpoint-prefix vec)))
+        (endpoint (and all-routes (tramp-rpc--vec-endpoint-identity vec))))
     (tramp-rpc--hash-remove-if
      (lambda (key _entry)
-       (and (consp key) (equal (car key) connection-key)))
+       (and (consp key)
+            (stringp (car key))
+            (if all-routes
+                (string-prefix-p endpoint-prefix (car key))
+              (equal (car key) connection-key))))
      tramp-rpc-magit--ancestor-scan-caches)
     (tramp-rpc--hash-remove-if
      (lambda (directory _timestamp)
-       (equal (tramp-rpc-magit--file-connection-key directory)
-              connection-key))
+       (if all-routes
+           (and (stringp directory)
+                (tramp-tramp-file-p directory)
+                (let ((tramp-default-proxies-alist tramp-cache-undefined))
+                  (ignore-errors
+                    (equal (tramp-rpc--vec-endpoint-identity
+                            (tramp-dissect-file-name directory))
+                           endpoint))))
+         (equal (tramp-rpc-magit--file-connection-key directory)
+                connection-key)))
      tramp-rpc-magit--prefetch-directories)))
 
 (defun tramp-rpc-magit--bound-table
@@ -230,8 +246,8 @@ Returns a cons cell (connection-key . directory) for hash table lookups."
   (cons (tramp-rpc--connection-key-string vec)
         (expand-file-name directory)))
 
-(defun tramp-rpc-magit--valid-process-cache (key)
-  "Return the non-expired process cache for KEY, or nil."
+(defun tramp-rpc-magit--valid-process-cache (key &optional vec)
+  "Return the non-expired process cache for KEY on VEC, or nil."
   (let* ((entry (gethash key tramp-rpc-magit--process-caches))
          ;; Older sessions may still contain the pre-TTL representation.
          (cache (if (hash-table-p entry)
@@ -242,7 +258,7 @@ Returns a cons cell (connection-key . directory) for hash table lookups."
     (cond
      ((not cache) nil)
      ((and time
-           (not (tramp-rpc-magit--process-cache-timestamp-valid-p time)))
+           (not (tramp-rpc-magit--process-cache-timestamp-valid-p time vec)))
       (remhash key tramp-rpc-magit--process-caches)
       nil)
      (t cache))))
@@ -253,16 +269,16 @@ Returns the cache hash table, or nil if none."
   (when (file-remote-p default-directory)
     (with-parsed-tramp-file-name default-directory nil
       (tramp-rpc-magit--valid-process-cache
-       (tramp-rpc-magit--get-cache-key v default-directory)))))
+       (tramp-rpc-magit--get-cache-key v default-directory) v))))
 
-(defun tramp-rpc-magit--process-cache-timestamp-valid-p (timestamp)
-  "Return non-nil when process cache TIMESTAMP is within its own TTL.
-When push notifications are unavailable, cap to
+(defun tramp-rpc-magit--process-cache-timestamp-valid-p (timestamp &optional vec)
+  "Return non-nil when process cache TIMESTAMP is within its own TTL for VEC.
+When push notifications are unavailable on VEC, cap to
 `tramp-rpc-watcher-unavailable-ttl' so unwatched changes surface promptly."
   (or (null tramp-rpc-magit-process-cache-ttl)
       (let ((ttl tramp-rpc-magit-process-cache-ttl))
-        (when (and (boundp 'tramp-rpc--watcher-degraded)
-                   tramp-rpc--watcher-degraded
+        (when (and vec
+                   (not (tramp-rpc--watcher-available-p vec))
                    (boundp 'tramp-rpc-watcher-unavailable-ttl))
           (setq ttl (min ttl tramp-rpc-watcher-unavailable-ttl)))
         (<= (- (float-time) timestamp) ttl))))
@@ -276,7 +292,8 @@ When push notifications are unavailable, cap to
      tramp-rpc-magit--process-caches tramp-rpc-magit--process-cache-max-size
      (lambda (entry)
        (and (listp entry) (plist-get entry :time)))
-     #'tramp-rpc-magit--process-cache-timestamp-valid-p)))
+     (lambda (ts)
+       (tramp-rpc-magit--process-cache-timestamp-valid-p ts vec)))))
 
 
 (defun tramp-rpc-magit--process-cache-key (&rest args)
@@ -306,9 +323,10 @@ containing characters such as `|' cannot collide with a different argv vector."
                          tramp-rpc-magit--ignorable-git-global-config)))
   "Global git arguments used for prefetched git commands.")
 
-(defconst tramp-rpc-magit--uncacheable-git-subcommands
-  '("update-index")
-  "Git subcommands that must never be served from the Magit process cache.")
+(defconst tramp-rpc-magit--readonly-git-subcommands
+  '("cat-file" "describe" "diff" "for-each-ref" "log" "ls-files"
+    "ls-tree" "merge-base" "rev-list" "rev-parse" "status")
+  "Git subcommands that are read-only and may be served from the Magit cache.")
 
 (defconst tramp-rpc-magit--state-files
   '("MERGE_HEAD" "REVERT_HEAD" "CHERRY_PICK_HEAD" "ORIG_HEAD"
@@ -449,7 +467,8 @@ The batch RPC supplies the same effective environment as `process-file'."
   `((key . ,(apply #'tramp-rpc-magit--process-cache-key args))
     (cmd . "git")
     (args . ,(vconcat (append tramp-rpc-magit--git-prefetch-prefix-args args)))
-    (cwd . ,directory)))
+    (cwd . ,(when directory
+              (tramp-rpc--path-to-bin directory)))))
 
 (defun tramp-rpc-magit--store-command-results (vec directory results &optional replace)
   "Merge commands.run_parallel RESULTS into DIRECTORY's process cache.
@@ -460,25 +479,25 @@ VEC is the TRAMP connection vector."
     (let* ((key (tramp-rpc-magit--get-cache-key vec directory))
            (cache (if replace
                       (make-hash-table :test 'equal)
-                    (or (tramp-rpc-magit--valid-process-cache key)
-                        (make-hash-table :test 'equal))))
-           (remote-prefix (file-remote-p directory)))
+                    (or (tramp-rpc-magit--valid-process-cache key vec)
+                        (make-hash-table :test 'equal)))))
       (dolist (entry results)
-        (let* ((cmd-key (if (symbolp (car entry))
-                            (symbol-name (car entry))
-                          (car entry)))
-               (data (cdr entry))
+        (let* ((cmd-key (alist-get 'key entry))
+               (data (alist-get 'result entry))
                (exit-code (alist-get 'exit_code data)))
-          ;; Older bounded-admission servers reported transient load this way.
-          ;; Keep accepting those responses, but never cache them as git results
-          ;; for the whole TTL.
-          (unless (eq (alist-get 'not_admitted data) t)
+          ;; Never cache timed-out, rejected, or failed-to-run commands as
+          ;; real git results for the whole TTL.
+          (when (and (integerp exit-code)
+                     (>= exit-code 0)
+                     (not (eq (alist-get 'timed_out data) t))
+                     (not (eq (alist-get 'not_admitted data) t)))
             (if (string-prefix-p "state_file:" cmd-key)
                 (let* ((remote-path (substring cmd-key (length "state_file:")))
-                       (tramp-path (concat remote-prefix remote-path)))
-                  (tramp-rpc--cache-put tramp-rpc--file-exists-cache
-                                        tramp-path
-                                        (= exit-code 0)))
+                       (tramp-path (tramp-rpc-magit--remote-path vec remote-path)))
+                  (tramp-rpc--cache-put
+                   tramp-rpc--file-exists-cache
+                   (tramp-rpc--file-cache-key vec tramp-path)
+                   (= exit-code 0)))
               (let* ((stdout-raw (alist-get 'stdout data))
                      (stdout (tramp-rpc--decode-output stdout-raw)))
                 (puthash cmd-key (cons exit-code stdout) cache))))))
@@ -555,8 +574,10 @@ whitespace."
     (delete-dups (nreverse files))))
 
 (defun tramp-rpc-magit--remote-path (vec localname)
-  "Return the TRAMP filename for LOCALNAME on VEC."
-  (tramp-make-tramp-file-name vec localname))
+  "Return the TRAMP filename for LOCALNAME on VEC, preserving explicit hops."
+  (let ((tramp-default-proxies-alist tramp-cache-undefined)
+        (tramp-show-ad-hoc-proxies t))
+    (tramp-make-tramp-file-name vec localname)))
 
 (defun tramp-rpc-magit--cache-file-stat (vec localname stat)
   "Populate TRAMP/file-exists caches for LOCALNAME from STAT.
@@ -576,19 +597,25 @@ VEC is the TRAMP connection vector."
         ;; whether following the symlink succeeds, so don't populate
         ;; `file-exists-p' or follow-stat from it.
         (unless symlink-p
-          (tramp-rpc--cache-put tramp-rpc--file-exists-cache filename (if stat t nil)))
+          (tramp-rpc--cache-put
+           tramp-rpc--file-exists-cache
+           (tramp-rpc--file-cache-key vec filename)
+           (if stat t nil)))
         (tramp-rpc--cache-file-stat-result vec ln stat t)
         (when stat
           (tramp-set-file-property
-           vec ln "file-attributes-nil"
+           vec ln (tramp-rpc--file-property-key vec ln "file-attributes-nil")
            (tramp-rpc--convert-file-attributes stat nil))
           (tramp-set-file-property
-           vec ln "file-attributes-integer"
+           vec ln (tramp-rpc--file-property-key vec ln "file-attributes-integer")
            (tramp-rpc--convert-file-attributes stat 'integer))
           (pcase (alist-get 'type stat)
-            ("directory" (tramp-set-file-property vec ln "file-directory-p" t))
+            ("directory"
+             (tramp-set-file-property
+              vec ln (tramp-rpc--file-property-key vec ln "file-directory-p") t))
             ((or "file" (pred null))
-             (tramp-set-file-property vec ln "file-directory-p" nil))))))))
+             (tramp-set-file-property
+              vec ln (tramp-rpc--file-property-key vec ln "file-directory-p") nil))))))))
 
 (defun tramp-rpc-magit--ref-short-names (cache)
   "Return short ref names from cached `for-each-ref' output in CACHE."
@@ -633,32 +660,41 @@ VEC is the TRAMP connection vector."
                               result)))
            (filename (tramp-rpc-magit--remote-path vec localname))
            (truename (tramp-rpc-magit--remote-path vec truename-local)))
-      (tramp-rpc--cache-put tramp-rpc--file-truename-cache filename truename))))
+      (tramp-rpc--cache-put
+       tramp-rpc--file-truename-cache
+       (tramp-rpc--file-cache-key vec filename)
+       truename))))
 
 (defun tramp-rpc-magit--prefetch-file-metadata (vec files)
   "Batch file.stat/file.truename for local FILES on VEC and cache them."
-  (let (items requests)
+  (let ((seen (make-hash-table :test 'equal))
+        items requests)
     (dolist (file files)
       (let ((local-file (directory-file-name file))
             (local-dir (directory-file-name (file-name-directory file))))
         (dolist (path (list local-file local-dir))
-          (when (and path (not (member (list 'stat path) items)))
-            (push (list 'stat path) items)
-            (push (cons "file.stat"
-                        (append (tramp-rpc--encode-path path) '((lstat . t))))
-                  requests)))
-        (unless (member (list 'truename local-file) items)
-          (push (list 'truename local-file) items)
-          (push (cons "file.truename" (tramp-rpc--encode-path local-file))
-                requests))))
+          (when path
+            (let ((stat-item (cons 'stat path)))
+              (unless (gethash stat-item seen)
+                (puthash stat-item t seen)
+                (push stat-item items)
+                (push (cons "file.stat"
+                            (append (tramp-rpc--encode-path path) '((lstat . t))))
+                      requests)))))
+        (let ((tn-item (cons 'truename local-file)))
+          (unless (gethash tn-item seen)
+            (puthash tn-item t seen)
+            (push tn-item items)
+            (push (cons "file.truename" (tramp-rpc--encode-path local-file))
+                  requests)))))
     (when requests
       (cl-mapc
        (lambda (item result)
          (unless (tramp-rpc--batch-error-p result)
            (pcase (car item)
-             ('stat (tramp-rpc-magit--cache-file-stat vec (cadr item) result))
+             ('stat (tramp-rpc-magit--cache-file-stat vec (cdr item) result))
              ('truename (tramp-rpc-magit--cache-file-truename
-                         vec (cadr item) result)))))
+                         vec (cdr item) result)))))
        (nreverse items)
        (tramp-rpc--call-batch vec (nreverse requests))))))
 
@@ -771,7 +807,7 @@ whose deferred body or `tab-width' painting can still inspect files."
               ((stringp file))
               (directory default-directory)
               ((file-remote-p directory))
-              ((tramp-rpc-file-name-p directory)))
+              ((tramp-rpc--managed-file-name-p directory)))
     (with-parsed-tramp-file-name directory nil
       (let* ((root-local (file-name-as-directory localname))
              (rel-file (if (file-name-absolute-p file)
@@ -856,12 +892,99 @@ our prefetch command/key."
       (setq rest (cdr rest)))
     (and safe rest)))
 
+(defun tramp-rpc-magit--git-output-flag-p (args)
+  "Return non-nil if ARGS contain a `--output' option before `--'."
+  (let ((found nil))
+    (while (and args (not found) (not (equal (car args) "--")))
+      (when (let ((arg (car args)))
+              (or (equal arg "--output")
+                  (string-prefix-p "--output=" arg)))
+        (setq found t))
+      (setq args (cdr args)))
+    found))
+
+(defun tramp-rpc-magit--git-config-readonly-p (rest)
+  "Return non-nil if `git config' arguments REST only read configuration."
+  (let ((read-flag nil)
+        (safe t)
+        (positional 0)
+        (first-positional nil))
+    (while (and rest safe)
+      (let ((arg (car rest)))
+        (cond
+         ((equal arg "--")
+          (when (and (null first-positional) (cdr rest))
+            (setq first-positional (cadr rest)))
+          (setq positional (+ positional (length (cdr rest)))
+                rest nil))
+         ((member arg '("--list" "-l" "--get" "--get-all"
+                        "--get-regexp" "--get-urlmatch"))
+          (setq read-flag t
+                rest (cdr rest)))
+         ((member arg '("--default" "--type"))
+          (if (cdr rest)
+              (setq rest (cddr rest))
+            (setq safe nil)))
+         ((member arg '("-z" "--null" "--bool" "--int" "--bool-or-int"
+                        "--path" "--expiry-date" "--local" "--global"
+                        "--system" "--worktree" "--includes" "--include"
+                        "--no-includes" "--show-origin" "--show-scope"
+                        "--name-only"))
+          (setq rest (cdr rest)))
+         ((string-prefix-p "-" arg)
+          (setq safe nil))
+         (t
+          (when (null first-positional)
+            (setq first-positional arg))
+          (setq positional (1+ positional)
+                rest (cdr rest))))))
+    ;; A single bare word without a section dot can be a subcommand such as
+    ;; `git config edit' (Git 2.46+), not a legacy config key lookup.
+    (and safe
+         (or read-flag
+             (and (= positional 1)
+                  first-positional
+                  (string-match-p "\\." first-positional))))))
+
+(defun tramp-rpc-magit--git-symbolic-ref-readonly-p (rest)
+  "Return non-nil if `git symbolic-ref' arguments REST only read a ref."
+  (let ((safe t)
+        (positional 0))
+    (while (and rest safe)
+      (let ((arg (car rest)))
+        (cond
+         ((equal arg "--")
+          (setq positional (+ positional (length (cdr rest)))
+                rest nil))
+         ((member arg '("--short" "-q" "--quiet" "--no-recurse" "--recurse"))
+          (setq rest (cdr rest)))
+         ((string-prefix-p "-" arg)
+          (setq safe nil))
+         (t
+          (setq positional (1+ positional)
+                rest (cdr rest))))))
+    (and safe (= positional 1))))
+
 (defun tramp-rpc-magit--git-cacheable-args-p (args)
-  "Return non-nil if normalized git ARGS may be cached."
-  (let ((subcommand (car args)))
+  "Return non-nil if normalized git ARGS are read-only and may be cached."
+  (let ((subcommand (car args))
+        (rest (cdr args)))
     (and subcommand
          (not (string-prefix-p "-" subcommand))
-         (not (member subcommand tramp-rpc-magit--uncacheable-git-subcommands)))))
+         (not (tramp-rpc-magit--git-output-flag-p rest))
+         (cond
+          ((member subcommand tramp-rpc-magit--readonly-git-subcommands) t)
+          ((equal subcommand "remote")
+           (or (null rest) (equal (car rest) "get-url")))
+          ((equal subcommand "reflog")
+           (or (null rest)
+               (member (car rest) '("show" "list" "exists"))
+               (string-prefix-p "-" (car rest))))
+          ((equal subcommand "symbolic-ref")
+           (tramp-rpc-magit--git-symbolic-ref-readonly-p rest))
+          ((equal subcommand "config")
+           (tramp-rpc-magit--git-config-readonly-p rest))
+          (t nil)))))
 
 (defun tramp-rpc-magit--git-cache-safe-environment-p ()
   "Return non-nil if the dynamic environment is safe for git cache reuse."
@@ -933,7 +1056,7 @@ Batch common git commands with commands.run_parallel, then fetch data that
 depends on those results and store eligible stdout in the `process-file'
 cache.  Also fetch ancestor markers."
   (when (and (file-remote-p directory)
-             (tramp-rpc-file-name-p directory))
+             (tramp-rpc--managed-file-name-p directory))
     ;; The git commands we run on the server rewrite .git/index, triggering
     ;; events that would clear the cache we're building.
     (let ((tramp-rpc--expected-fs-events
@@ -955,7 +1078,8 @@ cache.  Also fetch ancestor markers."
                (results (tramp-rpc-magit--run-parallel
                          v directory commands)))
           (when results
-            ;; Each result entry is (key . {exit_code, stdout, stderr}).  Git
+            ;; Each result entry is an alist with `key' and `result' fields,
+            ;; where `result' holds {exit_code, stdout, stderr, ...}.  Git
             ;; command results are stored as (exit-code . decoded-stdout), while
             ;; state file checks (key starts with "state_file:") populate the
             ;; file-exists cache.
@@ -997,14 +1121,12 @@ cache.  Also fetch ancestor markers."
 VEC is the TRAMP connection vector.  TOPLEVEL is the local path
 of the git worktree root on the remote."
   (when toplevel
-    (let* ((key (format "%s:%s" (tramp-rpc--connection-key-string vec) toplevel))
-           (entry (gethash key tramp-rpc--watched-directories)))
-      (unless (tramp-rpc--watch-entry-recursive-p entry)
+    (let ((tramp-dir (tramp-make-tramp-file-name vec toplevel)))
+      (unless (tramp-rpc-watched-directory-p tramp-dir t)
         ;; Not yet watching this worktree recursively - start watching.
         (condition-case err
             (progn
-              (tramp-rpc-watch-directory
-               (tramp-make-tramp-file-name vec toplevel) t)
+              (tramp-rpc-watch-directory tramp-dir t)
               (tramp-rpc--debug "auto-watching git worktree %s" toplevel))
           (error
            (tramp-rpc--debug "failed to auto-watch %s: %s"
@@ -1025,10 +1147,10 @@ the closest ancestor containing that marker, or nil if not found.
 This is much faster than checking each ancestor individually because
 the server scans the entire tree in one operation."
   (when (and (file-remote-p directory)
-             (tramp-rpc-file-name-p directory))
+             (tramp-rpc--managed-file-name-p directory))
     (with-parsed-tramp-file-name directory nil
       (let ((result (tramp-rpc--call v "ancestors.scan"
-                                     `((directory . ,(tramp-rpc--path-to-compatible-value
+                                     `((directory . ,(tramp-rpc--path-to-bin
                                                       localname))
                                        (markers . ,(vconcat markers))
                                        (max_depth . ,(or max-depth 10))))))
@@ -1050,9 +1172,11 @@ the server scans the entire tree in one operation."
 (defun tramp-rpc-magit--ancestor-scan-for-directory (directory)
   "Return cached ancestor marker scan for DIRECTORY, fetching it if needed."
   (let* ((directory (file-name-as-directory (expand-file-name directory)))
+         (vec (and (file-remote-p directory)
+                   (tramp-dissect-file-name directory)))
          (key (tramp-rpc-magit--ancestor-scan-cache-key directory))
          (entry (gethash key tramp-rpc-magit--ancestor-scan-caches)))
-    (if (and entry (tramp-rpc--cache-entry-valid-p (car entry)))
+    (if (and entry (tramp-rpc--cache-entry-valid-p (car entry) vec))
         (cdr entry)
       (when entry
         (remhash key tramp-rpc-magit--ancestor-scan-caches))
@@ -1102,12 +1226,14 @@ the server scans the entire tree in one operation."
   "Check if FILENAME exists using cached ancestor data.
 Returns t, nil, or \\='not-cached if not in cache."
   (let* ((expanded (expand-file-name filename))
+         (vec (and (file-remote-p expanded)
+                   (tramp-dissect-file-name expanded)))
          (basename (file-name-nondirectory expanded))
          (file-dir (file-name-as-directory
                     (directory-file-name
                      (or (file-name-directory (tramp-file-local-name expanded))
                          (tramp-file-local-name expanded)))))
-         (connection-key (tramp-rpc-magit--file-connection-key expanded))
+         (connection-key (and vec (tramp-rpc--connection-key-string vec)))
          (answer 'not-cached))
     (when (member basename tramp-rpc-magit--ancestor-marker-names)
       ;; Reuse any dynamic scan whose root is below this candidate directory;
@@ -1115,7 +1241,7 @@ Returns t, nil, or \\='not-cached if not in cache."
       (maphash
        (lambda (key entry)
          (when (and (eq answer 'not-cached)
-                    (tramp-rpc--cache-entry-valid-p (car entry))
+                    (tramp-rpc--cache-entry-valid-p (car entry) vec)
                     (equal (car key) connection-key)
                     (tramp-rpc-magit--ancestor-cache-covers-p
                      (cdr key) file-dir))
@@ -1135,7 +1261,7 @@ Returns t, nil, or \\='not-cached if not in cache."
           (maphash
            (lambda (prefetch-directory timestamp)
              (when (and (not covering-prefetch)
-                        (tramp-rpc--cache-entry-valid-p timestamp)
+                        (tramp-rpc--cache-entry-valid-p timestamp vec)
                         (equal connection-key
                                (tramp-rpc-magit--file-connection-key
                                 prefetch-directory))
@@ -1236,7 +1362,8 @@ Ancestor scans are computed from marker-file metadata, so they go with it
 for VEC's connection.  A nil VEC means every cache is being cleared, so
 all Magit caches go, including prefetched status."
   (if vec
-      (tramp-rpc-magit--clear-ancestor-caches-for-connection vec)
+      (tramp-rpc-magit--clear-ancestor-caches-for-connection
+       vec tramp-rpc--cache-invalidation-all-routes)
     (tramp-rpc-magit--clear-cache)))
 
 ;; ============================================================================
@@ -1259,7 +1386,7 @@ all Magit caches go, including prefetched status."
   (when (and tramp-rpc-magit-optimize
              (derived-mode-p 'magit-status-mode)
              (file-remote-p default-directory)
-             (tramp-rpc-file-name-p default-directory)
+             (tramp-rpc--managed-file-name-p default-directory)
              (tramp-rpc-magit--section-slot section 'hidden)
              (memq (tramp-rpc-magit--section-slot section 'type)
                    tramp-rpc-magit--lazy-status-section-types)
@@ -1285,7 +1412,7 @@ SECTION is the Magit section being handled."
            (if (and tramp-rpc-magit-disable-remote-diff-tab-width-detection
                     (derived-mode-p 'magit-status-mode)
                     (file-remote-p default-directory)
-                    (tramp-rpc-file-name-p default-directory))
+                    (tramp-rpc--managed-file-name-p default-directory))
                nil
              (and (boundp 'magit-diff-adjust-tab-width)
                   magit-diff-adjust-tab-width))))
@@ -1317,7 +1444,7 @@ The git index rewrites of the refresh do not clear its caches.  ORIG-FUN is
          (magit-diff-adjust-tab-width
           (if (and tramp-rpc-magit-disable-remote-diff-tab-width-detection
                    (file-remote-p directory)
-                   (tramp-rpc-file-name-p directory))
+                   (tramp-rpc--managed-file-name-p directory))
               nil
             (and (boundp 'magit-diff-adjust-tab-width)
                  magit-diff-adjust-tab-width))))
@@ -1350,7 +1477,7 @@ The git index rewrites of the refresh do not clear its caches.  ORIG-FUN is
         (magit-diff-adjust-tab-width
          (if (and tramp-rpc-magit-disable-remote-diff-tab-width-detection
                   (file-remote-p default-directory)
-                  (tramp-rpc-file-name-p default-directory))
+                  (tramp-rpc--managed-file-name-p default-directory))
              nil
            (and (boundp 'magit-diff-adjust-tab-width)
                 magit-diff-adjust-tab-width))))
@@ -1473,12 +1600,16 @@ be available, and uses alien indexing for better performance."
   (setq tramp-rpc-magit--projectile-enabled nil)
   (message "tramp-rpc projectile optimizations disabled"))
 
-(defun tramp-rpc-magit-install-optional-handlers ()
-  "Install handlers for loaded Magit and Projectile packages."
-  (when (and (featurep 'magit) tramp-rpc-magit-optimize
+(defun tramp-rpc-magit-install-optional-handlers (&optional feature)
+  "Install handlers for loaded Magit and Projectile packages.
+When FEATURE is non-nil, only install handlers for that feature
+\(`magit' or `projectile')."
+  (when (and (or (null feature) (eq feature 'magit))
+             (featurep 'magit) tramp-rpc-magit-optimize
              (not tramp-rpc-magit--magit-enabled))
     (tramp-rpc-magit-enable))
-  (when (and (featurep 'projectile)
+  (when (and (or (null feature) (eq feature 'projectile))
+             (featurep 'projectile)
              (not tramp-rpc-magit--projectile-enabled))
     (tramp-rpc-projectile-enable)))
 
@@ -1488,23 +1619,82 @@ be available, and uses alien indexing for better performance."
 
 (defun tramp-rpc-magit-unload-function ()
   "Unload function for tramp-rpc-magit.
-Removes handlers."
+Removes handlers and internal hook callbacks."
   ;; Remove all handlers.
   (tramp-rpc-magit-disable)
   (tramp-rpc-projectile-disable)
+  (remove-hook 'tramp-rpc-connection-invalidate-functions
+               #'tramp-rpc-magit--clear-status-cache-for-connection)
+  (remove-hook 'tramp-rpc-fs-events-functions
+               #'tramp-rpc-magit--clear-status-cache-for-paths)
+  (remove-hook 'tramp-rpc-cache-invalidate-functions
+               #'tramp-rpc-magit--cache-invalidated)
+  (remove-hook 'tramp-rpc-file-exists-cache-functions
+               #'tramp-rpc-magit--file-exists-p)
+  (when (eq tramp-rpc-process-file-cache-lookup-function
+            #'tramp-rpc-magit--process-cache-lookup)
+    (setq tramp-rpc-process-file-cache-lookup-function nil))
+  (remove-hook 'tramp-rpc-process-file-after-run-functions
+               #'tramp-rpc-magit--process-file-after-run)
   ;; Return nil to allow normal unload to proceed
   nil)
 
-;; Prefetched status output is keyed by connection and stale as soon as the
-;; server reports a change or the connection is retired.  Ancestor scans
-;; follow the file metadata they were derived from.  These internal callbacks
-;; keep standalone module use correct; they do not enable the Magit integration.
+(defun tramp-rpc-magit--process-file-after-run
+    (vec directory program args infile cache-output-p exit-code stdout)
+  "Update Magit caches after `process.run' completes for PROGRAM ARGS.
+VEC identifies the remote connection and DIRECTORY is the working directory.
+When CACHE-OUTPUT-P is non-nil and the git command is read-only with a safe
+environment and nil INFILE, store EXIT-CODE and STDOUT in the process cache.
+Otherwise, clear the active status memo on mutating or unsafe git commands
+even for non-cacheable destinations (such as `magit-call-git').  When INFILE
+is nil and the command is `git update-index --refresh', trigger a prefetch."
+  (when (or (string-suffix-p "/git" program)
+            (string= "git" program))
+    (let* ((core-args (tramp-rpc-magit--strip-git-prefix-args args))
+           (safe-env (tramp-rpc-magit--git-cache-safe-environment-p)))
+      (if (and cache-output-p
+               (null infile)
+               safe-env
+               (tramp-rpc-magit--git-cacheable-args-p core-args))
+          (tramp-rpc-magit--process-cache-store program args exit-code stdout)
+        ;; Even when stdout/stderr are merged, sent to a buffer, or run with
+        ;; extra GIT_* variables, a non-cacheable git command invalidates any
+        ;; active pre-snapshot status memo.
+        (when (and tramp-rpc-magit--status-memo
+                   (bound-and-true-p tramp-rpc-magit--allow-process-cache)
+                   (not (and (null infile)
+                             safe-env
+                             (tramp-rpc-magit--git-cacheable-args-p core-args))))
+          (clrhash tramp-rpc-magit--status-memo)))
+      ;; Let the real `update-index --refresh' run, then build the read snapshot
+      ;; used by later Magit calls.  It exits 1 when tracked files need an update,
+      ;; which is the usual state of a worktree with changes.
+      (when (and (null infile)
+                 (bound-and-true-p tramp-rpc-magit--allow-process-cache)
+                 (memql exit-code '(0 1))
+                 safe-env
+                 (equal (car core-args) "update-index")
+                 (member "--refresh" core-args))
+        (tramp-rpc-magit--clear-status-cache-for-connection vec)
+        (tramp-rpc-magit--prefetch directory)))))
+
+;; Register callbacks on package-internal hooks defined in tramp-rpc-transport
+;; and tramp-rpc-cache so prefetched status output is invalidated when the
+;; server reports a change or the connection is retired, and ancestor scans
+;; follow the file metadata they were derived from, without circular requires.
+;; Use depth 90 to run late; these hooks are global.
 (add-hook 'tramp-rpc-connection-invalidate-functions
-          #'tramp-rpc-magit--clear-status-cache-for-connection t)
+          #'tramp-rpc-magit--clear-status-cache-for-connection 90)
 (add-hook 'tramp-rpc-fs-events-functions
-          #'tramp-rpc-magit--clear-status-cache-for-paths t)
+          #'tramp-rpc-magit--clear-status-cache-for-paths 90)
 (add-hook 'tramp-rpc-cache-invalidate-functions
-          #'tramp-rpc-magit--cache-invalidated t)
+          #'tramp-rpc-magit--cache-invalidated 90)
+(add-hook 'tramp-rpc-file-exists-cache-functions
+          #'tramp-rpc-magit--file-exists-p 90)
+(setq tramp-rpc-process-file-cache-lookup-function
+      #'tramp-rpc-magit--process-cache-lookup)
+(add-hook 'tramp-rpc-process-file-after-run-functions
+          #'tramp-rpc-magit--process-file-after-run 90)
 
 (provide 'tramp-rpc-magit)
 ;;; tramp-rpc-magit.el ends here
