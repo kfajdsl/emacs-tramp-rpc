@@ -10132,6 +10132,19 @@ Becoming root needs no password here, but becoming deploy does."
                  "armv7-unknown-linux-musleabihf"))
   (should (equal (tramp-rpc-deploy--normalize-machine "armv6l") "arm")))
 
+(ert-deftest tramp-rpc-mock-test-deploy-activation-fits-darwin-pty ()
+  "A source build must fit the 1024-byte canonical input lines of a Mac PTY."
+  :tags '(:deploy)
+  (let* ((name "tramp-rpc-server-git-0123456789ab-abcdef012345-build")
+         (dir ".cache/emacs/tramp-rpc/")
+         (command (tramp-rpc-deploy--activation-command
+                   (concat "/Users/example/" dir ".tramp-rpc-transfer.ABC123/" name)
+                   (concat "~/" dir name) (make-string 64 ?a)))
+         ;; Include the suffix appended by `tramp-send-command-and-check'.
+         (input (concat command " 2>/dev/null; echo tramp_exit_status $?")))
+    (dolist (line (split-string input "\n"))
+      (should (< (string-bytes line) 1024)))))
+
 (ert-deftest tramp-rpc-mock-test-deploy-activation-installs-verified-binary ()
   "Activation installs or replaces a regular file and makes it executable."
   :tags '(:deploy)

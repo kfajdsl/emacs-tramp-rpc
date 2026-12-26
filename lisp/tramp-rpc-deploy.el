@@ -1109,13 +1109,21 @@ with a structured ERR: diagnostic line without terminating a persistent shell."
         (tmp-reg (tramp-rpc-deploy--regular-nonsymlink-test temporary))
         (dest-reg (tramp-rpc-deploy--regular-nonsymlink-test destination))
         (dest-exec (tramp-rpc-deploy--regular-nonsymlink-test destination t)))
+    ;; A Darwin PTY in canonical mode can discard the terminating newline
+    ;; of a command longer than 1024 bytes.  Keep physical lines short
+    ;; inside the subshell so activation still runs as one transaction.
     (format
-     "( test -s %s || { printf 'ERR:empty\\n'; exit 1; }; \
-%s && chmod +x %s && %s && (test ! -e %s && ! test -L %s || %s) || { printf 'ERR:activate\\n'; exit 1; }; \
-actual=$(%s); \
-if test -z \"$actual\"; then printf 'ERR:no-checksum\\n'; exit 1; fi; \
-if test \"$actual\" != %s; then printf 'ERR:checksum:%%s\\n' \"$actual\"; exit 1; fi; \
-mv -f %s %s && %s || { printf 'ERR:activate\\n'; exit 1; } )"
+     "( test -s %s || { printf 'ERR:empty\\n'; exit 1; }
+%s &&
+chmod +x %s &&
+%s &&
+(test ! -e %s && ! test -L %s ||
+ %s) || { printf 'ERR:activate\\n'; exit 1; }
+actual=$(%s)
+if test -z \"$actual\"; then printf 'ERR:no-checksum\\n'; exit 1; fi
+if test \"$actual\" != %s; then printf 'ERR:checksum:%%s\\n' \"$actual\"; exit 1; fi
+mv -f %s %s &&
+%s || { printf 'ERR:activate\\n'; exit 1; } )"
      tmp
      tmp-reg tmp tmp-reg dest dest dest-reg
      (tramp-rpc-deploy--checksum-shell-fragment temporary)
