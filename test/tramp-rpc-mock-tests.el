@@ -10132,6 +10132,21 @@ Becoming root needs no password here, but becoming deploy does."
                  "armv7-unknown-linux-musleabihf"))
   (should (equal (tramp-rpc-deploy--normalize-machine "armv6l") "arm")))
 
+(ert-deftest tramp-rpc-mock-test-deploy-checksum-from-remote-home ()
+  "Hash local bytes without resolving a remote home during connection setup."
+  :tags '(:deploy)
+  (let* ((bytes (unibyte-string 0 #xff 13 10 #x80))
+         (file (let ((coding-system-for-write 'no-conversion))
+                 (make-temp-file "tramp-rpc-checksum" nil nil bytes)))
+         (directory "/rpc:checksum-test:~/")
+         (vec (tramp-dissect-file-name directory)))
+    (unwind-protect
+        (let ((default-directory directory)
+              (tramp-rpc--connecting-keys (list (tramp-rpc--connection-key vec))))
+          (should (equal (tramp-rpc-deploy--compute-checksum file)
+                         (secure-hash 'sha256 bytes))))
+      (delete-file file))))
+
 (ert-deftest tramp-rpc-mock-test-deploy-activation-fits-darwin-pty ()
   "A source build must fit the 1024-byte canonical input lines of a Mac PTY."
   :tags '(:deploy)

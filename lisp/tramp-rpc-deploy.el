@@ -1149,7 +1149,10 @@ mv -f %s %s &&
   (with-temp-buffer
     (set-buffer-multibyte nil)
     (insert-file-contents-literally file)
-    (secure-hash 'sha256 (current-buffer))))
+    ;; Coding detection can expand a remote `default-directory' containing
+    ;; ~ and reenter the very connection we are setting up.
+    (let ((coding-system-for-write 'no-conversion))
+      (secure-hash 'sha256 (current-buffer)))))
 
 (defun tramp-rpc-deploy--remote-checksum (vec path)
   "Get SHA256 checksum of remote PATH on VEC.
